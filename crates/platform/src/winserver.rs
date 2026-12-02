@@ -56,6 +56,10 @@
 //! the copy is started inside the job and a warning says the session may
 //! end with the ssh connection. Nothing is elevated and no service is used:
 //! the copy runs with the same token as the process ssh started.
+//!
+//! Two things the ssh bootstrap needs on Windows and nowhere else:
+//! `PAINT_PAUSE` (the `MOSH CONNECT` line through ConPTY's redraws under
+//! `ssh -t`) and `args` (mosh.pl's single quotes, which cmd.exe passes on).
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -73,6 +77,7 @@ use windows_sys::Win32::System::Console::{
     GetConsoleMode, GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
     STD_OUTPUT_HANDLE,
 };
+use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::Threading::{
@@ -107,6 +112,94 @@ fn is_console(which: STD_HANDLE) -> bool {
 /// `isatty( STDIN_FILENO )`.
 pub fn stdin_is_console() -> bool {
     is_console(STD_INPUT_HANDLE)
+}
+
+/// `isatty( STDOUT_FILENO )`.
+pub fn stdout_is_console() -> bool {
+    is_console(STD_OUTPUT_HANDLE)
+}
+
+/// How long to wait after each line written to a console when the line
+/// must reach the other end as written. Under `ssh -t`, Windows OpenSSH runs
+/// the command in a pseudoconsole, and ConPTY does not forward the bytes: it
+/// redraws the screen, at most about once per 16 ms. One redraw covering
+/// several lines moves the cursor over blank lines with `CSI row;1H`
+/// instead of newlines, and the first redraw also starts with ConPTY's own
+/// mode, clear-screen and title sequences. mosh.pl finds the `MOSH CONNECT`
+/// line only at the start of a line and with nothing but white space after
+/// the key, so the first process writes each line before and including it on
+/// its own and waits this long after each: every redraw then moves the
+/// cursor down one line, which ConPTY sends as `\r\n` (PLAN 7.1). 10 ms
+/// already worked in 40 of 40 runs on Windows 11; this leaves a margin.
+pub const PAINT_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The arguments after the program name, as `std::env::args_os` gives them,
+/// except when the command line is in the quoting mosh.pl uses. mosh.pl asks
+/// ssh to run `mosh-server 'new' '-c' '256' ...`: every argument in POSIX
+/// single quotes, with `'\''` for a quote inside one. A POSIX shell or
+/// PowerShell removes those quotes, but cmd.exe, Windows OpenSSH's default
+/// shell, passes them on. A command line whose first argument is `'new'`,
+/// quotes included, is decoded with the POSIX rules mosh.pl's `shell_quote`
+/// relies on: white space separates words, `'...'` is literal, and outside
+/// quotes `\` takes the next character literally. Nobody types `'new'` with
+/// the quotes, so every other command line keeps the usual Windows rules.
+pub fn args() -> Vec<OsString> {
+    // SAFETY: GetCommandLineW returns a pointer to the process's command
+    // line, NUL-terminated and valid for the life of the process.
+    let raw = unsafe {
+        let p = GetCommandLineW();
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        std::slice::from_raw_parts(p, n).to_vec()
+    };
+    decode_mosh_pl_command_line(&raw)
+        .unwrap_or_else(|| std::env::args_os().skip(1).collect::<Vec<_>>())
+}
+
+/// `args` for a given command line: None unless it is in mosh.pl's quoting.
+fn decode_mosh_pl_command_line(raw: &[u16]) -> Option<Vec<OsString>> {
+    let space = |c: u16| c == u16::from(b' ') || c == u16::from(b'\t');
+    /* the program name, by the Windows rules: quoted, or up to white space */
+    let mut i = 0;
+    if raw.first() == Some(&u16::from(b'"')) {
+        i = 1 + raw[1..].iter().position(|&c| c == u16::from(b'"'))? + 1;
+    } else {
+        while i < raw.len() && !space(raw[i]) {
+            i += 1;
+        }
+    }
+    while i < raw.len() && space(raw[i]) {
+        i += 1;
+    }
+    let rest = &raw[i..];
+    let first: Vec<u16> = "'new'".encode_utf16().collect();
+    if !rest.starts_with(&first) || rest.get(first.len()).is_some_and(|&c| !space(c)) {
+        return None;
+    }
+    let mut words = Vec::new();
+    let mut word: Option<Vec<u16>> = None;
+    let mut j = 0;
+    while j < rest.len() {
+        let c = rest[j];
+        if space(c) {
+            words.extend(word.take().map(|w| OsString::from_wide(&w)));
+        } else if c == u16::from(b'\'') {
+            let end = j + 1 + rest[j + 1..].iter().position(|&c| c == u16::from(b'\''))?;
+            word.get_or_insert_with(Vec::new)
+                .extend_from_slice(&rest[j + 1..end]);
+            j = end;
+        } else if c == u16::from(b'\\') && j + 1 < rest.len() {
+            word.get_or_insert_with(Vec::new).push(rest[j + 1]);
+            j += 1;
+        } else {
+            word.get_or_insert_with(Vec::new).push(c);
+        }
+        j += 1;
+    }
+    words.extend(word.map(|w| OsString::from_wide(&w)));
+    Some(words)
 }
 
 /// The Windows counterpart of the login shell from `getpwuid`: the shell
@@ -325,10 +418,13 @@ pub fn spawn_detached(args: &[OsString]) -> io::Result<Detached> {
 }
 
 /// Copy `from` to `to` until end of file, calling `on_line` with each
-/// complete line once it was written. Returns everything copied.
+/// complete line once it was written. When `painted` (`to` is a console),
+/// each line is written on its own and followed by `PAINT_PAUSE`. Returns
+/// everything copied.
 fn copy_until_eof(
     from: OwnedHandle,
     mut to: impl Write,
+    painted: bool,
     mut on_line: impl FnMut(&[u8]),
 ) -> Vec<u8> {
     let mut file = std::fs::File::from(from);
@@ -338,21 +434,29 @@ fn copy_until_eof(
         match file.read(&mut buf) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let _ = to.write_all(&buf[..n]);
-                let _ = to.flush();
                 let start = seen.len();
                 seen.extend_from_slice(&buf[..n]);
-                /* lines that ended in this chunk */
+                /* the start of the line this chunk continues */
                 let mut line_start = seen[..start]
                     .iter()
                     .rposition(|&b| b == b'\n')
                     .map_or(0, |i| i + 1);
+                let mut written = start;
                 for i in start..seen.len() {
                     if seen[i] == b'\n' {
+                        let _ = to.write_all(&seen[written..=i]);
+                        let _ = to.flush();
+                        written = i + 1;
+                        if painted {
+                            std::thread::sleep(PAINT_PAUSE);
+                        }
                         on_line(&seen[line_start..i]);
                         line_start = i + 1;
                     }
                 }
+                /* the unfinished line, for a prompt that never ends one */
+                let _ = to.write_all(&seen[written..]);
+                let _ = to.flush();
             }
         }
     }
@@ -362,13 +466,17 @@ fn copy_until_eof(
 impl Detached {
     /// Copy the copy's stdout and stderr to ours until it closes them (it
     /// detached) or exits. `on_line` sees each complete stdout line right
-    /// after it was copied. Returns everything the copy wrote to stdout.
+    /// after it was copied. Where ours is a console, lines are written one at
+    /// a time with `PAINT_PAUSE` after each, so the `MOSH CONNECT` line keeps
+    /// its form through ConPTY. Returns everything the copy wrote to stdout.
     pub fn relay_output(&mut self, mut on_line: impl FnMut(&[u8])) -> Vec<u8> {
         let stderr = self.stderr.take();
-        let errors =
-            stderr.map(|h| std::thread::spawn(move || copy_until_eof(h, io::stderr(), |_| {})));
+        let errors_painted = is_console(STD_ERROR_HANDLE);
+        let errors = stderr.map(|h| {
+            std::thread::spawn(move || copy_until_eof(h, io::stderr(), errors_painted, |_| {}))
+        });
         let out = match self.stdout.take() {
-            Some(h) => copy_until_eof(h, io::stdout(), &mut on_line),
+            Some(h) => copy_until_eof(h, io::stdout(), stdout_is_console(), &mut on_line),
             None => Vec::new(),
         };
         if let Some(t) = errors {

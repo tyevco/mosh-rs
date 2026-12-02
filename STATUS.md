@@ -777,3 +777,13 @@ Also in this commit: the unused `unicode-width` and `lexopt` declarations are re
   - `exit` in cmd.exe: client printed `[mosh is exiting.]`, `CLIENT_EXIT=0`; server 101260, cmd.exe 100196, conhost.exe 94756 all gone; UDP 60110 unbound.
 - Checks (WSL, against this tree): `cargo fmt --all --check` 0; `cargo clippy --workspace --all-targets -- -D warnings` 0; the same with `--target x86_64-pc-windows-gnu -p mosh-platform -p mosh -p mosh-tests` 0; `cargo +1.89.0 clippy` Linux workspace 0 and Windows target 0. The Linux test suites were not rerun for this change (the Unix server code path is unchanged; CI runs them on push).
 - Not tested: ssh bootstrap via Windows OpenSSH (no sshd on the test PC), `pwsh.exe`, MSVC build, Windows 10, ARM64; `tests/windows-server-wine.sh` has not completed a run.
+## 2026-12-02 Windows server: mosh.pl bootstrap through a pseudoconsole (claude session, WIP, no gate)
+
+- What changed: the first process paces its lines before and including `MOSH CONNECT` when stdout is a console (`winserver::PAINT_PAUSE`, 50 ms), and decodes mosh.pl's single-quoted command line (`winserver::args`). New test tool `tests/src/bin/conpty-capture.rs`.
+- Before: `conpty-capture ... cmd.exe /c "mosh-server.exe new -p 60120 -c 256"` and mosh.pl 1.4.0's parsing loop: `NOT FOUND` (line 1 was ConPTY's start-up sequences, `CSI 3;1H` and `MOSH CONNECT ...`).
+- After, mosh.pl's exact remote command under `cmd.exe /c` in a pseudoconsole, `SSH_CONNECTION='127.0.0.1 50000 172.22.0.1 22'`:
+  - `mosh-server 'new' '-c' '256' '-s' '-p' '60130' '-l' 'LANG=en_US.UTF-8'`: line 1 ConPTY's sequences ending in `\r\n`, line 2 `MOSH CONNECT 60130 <key>`, verdict `PARSED (port 60130)`; bound to 172.22.0.1 (`-s`). mosh 1.4.0 client with that key: `C:\Users\micro>` prompt; `exit`: `[mosh is exiting.]`, exit 0.
+  - The same with `'--' 'cmd.exe' '/k' 'echo it'\''s here'` on 60131: `PARSED (port 60131)`; the client showed `it's here`; `exit`: exit 0. No mosh-server process left.
+  - Piped (`cmd /c "mosh-server 'new' '-p' '60132' > file"` and the unquoted form): output starts with `MOSH CONNECT`, no ESC byte, exit 0.
+- Checks: `cargo fmt --all --check` 0; `cargo clippy --workspace --all-targets -- -D warnings` 0; Windows target (`-p mosh-platform -p mosh -p mosh-tests`) 0; `cargo +1.89.0 clippy` Linux 0, Windows 0.
+- Not tested: a real sshd (not installed yet).

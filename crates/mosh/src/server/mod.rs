@@ -337,6 +337,9 @@ pub fn main() -> i32 {
     disable_dumping_core();
 
     let argv: Vec<OsString> = std::env::args_os().collect();
+    /* cmd.exe passes mosh.pl's quotes on (winserver::args) */
+    #[cfg(windows)]
+    let argv: Vec<OsString> = argv.into_iter().take(1).chain(winserver::args()).collect();
     /* Detect edge case */
     assert!(!argv.is_empty());
     let argv0 = argv[0].to_string_lossy().into_owned();
@@ -1383,7 +1386,7 @@ fn warn_unattached(ignore_entry: &str) {
 /// (upstream goes on without detaching when fork fails).
 #[cfg(windows)]
 fn detach_parent() -> Option<i32> {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args = winserver::args();
     let mut child = match winserver::spawn_detached(&args) {
         Ok(child) => child,
         Err(e) => {
@@ -1404,8 +1407,19 @@ fn detach_parent() -> Option<i32> {
      * around that. (The copy's stdin is not a console, so this process does it.)
      */
     if winserver::stdin_is_console() {
-        outp!("\r\n\n"); /* puts( "\r\n" ) */
-        let _ = io::stdout().flush();
+        if winserver::stdout_is_console() {
+            /* The same bytes one line at a time, each redrawn by ConPTY
+            before the next, so ConPTY's first redraw ends with a newline
+            and MOSH CONNECT starts a line (winserver::PAINT_PAUSE). */
+            for part in ["", "\r\n", "\n"] {
+                outp!("{part}");
+                let _ = io::stdout().flush();
+                std::thread::sleep(winserver::PAINT_PAUSE);
+            }
+        } else {
+            outp!("\r\n\n"); /* puts( "\r\n" ) */
+            let _ = io::stdout().flush();
+        }
     }
 
     let the_pid = child.pid;

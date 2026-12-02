@@ -391,7 +391,13 @@ Tested on 2026-12-02 on Windows 11 Home 10.0.26200 x64 (`mosh-server.exe` cross-
 | Roaming | output continues after two client address changes, and after a 2-minute outage that came back from a new client port |
 | `exit` in the shell | the client prints `[mosh is exiting.]` and exits 0; the server, `cmd.exe` and `conhost.exe` are gone and the port is free |
 
-Not tested yet: the ssh bootstrap through Windows OpenSSH (`mosh user@windows-host`, including whether the session outlives ssh and whether the launcher still finds the `MOSH CONNECT` line when ssh allocates a pty; `mosh --no-ssh-pty` is the fallback), `pwsh.exe`, Windows 10, ARM64, and an MSVC build of the server.
+Two things Windows OpenSSH does differently from a Unix sshd are handled in the server, so `mosh user@windows-host` needs no extra options:
+
+- Under a pty, ConPTY re-draws the output and would put its own escape sequences in front of `MOSH CONNECT`. The server writes the lines up to and including `MOSH CONNECT` one at a time, 50 ms apart, so the line arrives intact. With the exact command `mosh.pl` sends, run under `cmd.exe /c` in a pseudoconsole, upstream's own parsing rule found the line every time, and the mosh 1.4.0 client connected with the key it read.
+- `mosh.pl` single-quotes every argument for a POSIX shell, and cmd.exe passes the quotes through. The server decodes a command line that starts with `'new'` the way a POSIX shell would. A command such as `mosh host -- cmd.exe /k "echo it's here"` arrives intact.
+
+Not tested yet: a real ssh connection through Windows OpenSSH's `sshd` (the checks above stand in for it), whether the session outlives the ssh connection there, `pwsh.exe`, Windows 10, ARM64, and an MSVC build of the server.
+Under a pty, ConPTY's start-up sequences reach the launcher, which prints them before `mosh-client` starts. They clear the screen, set the window title, and turn on focus reporting and win32-input-mode in terminals that support them. A plain `ssh -t` to Windows shows the same sequences.
 
 ## How correctness is checked
 
