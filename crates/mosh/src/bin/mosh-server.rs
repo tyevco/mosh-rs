@@ -30,15 +30,9 @@
 //
 // Ported from: upstream/src/frontend/mosh-server.cc
 
-//! `mosh-server`: see `mosh::server`. Unix only, as upstream (PLAN section 7).
+//! `mosh-server`: see `mosh::server`. Unix, and Windows through a
+//! pseudoconsole (PLAN section 7.1).
 
-#[cfg(unix)]
 fn main() {
     std::process::exit(mosh::server::main());
-}
-
-#[cfg(not(unix))]
-fn main() {
-    mosh_platform::errln!("mosh-server is not supported on Windows");
-    std::process::exit(1);
 }

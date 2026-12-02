@@ -33,10 +33,13 @@
 //! Everything that differs between operating systems lives here: the local
 //! terminal (raw mode, size, reads and writes), the event loop's `Select`,
 //! the pseudoterminal (unix only), process spawning for the launcher, and
-//! locale checks, and the system calls only mosh-server makes (unix only).
+//! locale checks, and the system calls only mosh-server makes (`server` on
+//! unix; `conpty` and `winserver` on Windows, PLAN section 7.1).
 
 #![deny(missing_docs)]
 
+#[cfg(windows)]
+pub mod conpty;
 pub mod coredump;
 pub mod locale;
 pub mod netdb;
@@ -49,3 +52,5 @@ pub mod server;
 pub mod socket;
 pub mod stdio;
 pub mod tty;
+#[cfg(windows)]
+pub mod winserver;

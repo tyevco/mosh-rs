@@ -33,7 +33,16 @@
 //! The mosh server: binds the UDP port, prints `MOSH CONNECT`, runs the user's shell
 //! under a pseudoterminal and synchronizes its screen to the client.
 //! Ported from upstream `src/frontend/mosh-server.cc`, top to bottom, with
-//! the same function names. Unix only, as upstream.
+//! the same function names.
+//!
+//! Windows (PLAN section 7.1, no upstream equivalent): the same code runs
+//! with three substitutions. `fork()` becomes a detached copy of this
+//! executable (`detach_parent`, `mosh_platform::winserver`); `forkpty` and
+//! `execvp` become a pseudoconsole (`mosh_platform::conpty`), started
+//! suspended and resumed where upstream closes the release pipe; and the
+//! default command is the shell Windows OpenSSH would start. The motd and
+//! the detached-session warning are not ported there (no motd files, no
+//! utmp).
 //!
 //! Not ported, as the devbox upstream build (`config.h`) has them off or
 //! PLAN section 9 item 2 excludes them: syslog (`HAVE_SYSLOG` undefined),
@@ -45,27 +54,41 @@
 //! returning `Result`: an error skips the rest of the iteration, as a
 //! throw does.
 
-#![cfg(unix)]
-
 use mosh_platform::{errln, errp, outln, outp};
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use mosh_network::crypto::myatoi;
 use mosh_network::{freeze_timestamp, timestamp, Connection, Error, State, Transport};
-use mosh_platform::coredump::{disable_dumping_core, reenable_dumping_core};
+#[cfg(windows)]
+use mosh_platform::conpty::ConPty;
+use mosh_platform::coredump::disable_dumping_core;
+#[cfg(unix)]
+use mosh_platform::coredump::reenable_dumping_core;
 use mosh_platform::locale::{
     clear_locale_variables, get_ctype, is_utf8_locale, locale_charset, set_native_locale,
 };
+#[cfg(unix)]
 use mosh_platform::pty::{self, Fork};
-use mosh_platform::select::{Select, SIGHUP, SIGINT, SIGPIPE, SIGTERM, SIGUSR1};
+use mosh_platform::select::{Select, SIGTERM, SIGUSR1};
+#[cfg(unix)]
+use mosh_platform::select::{SIGHUP, SIGINT, SIGPIPE};
+#[cfg(unix)]
 use mosh_platform::server as sys;
 use mosh_platform::socket::strerror;
+use mosh_platform::tty::Fd;
+#[cfg(windows)]
+use mosh_platform::winserver;
 
 use crate::statesync::{Complete, UserAction, UserStream};
 
@@ -76,11 +99,45 @@ const PACKAGE_STRING: &str = concat!("mosh-rs ", env!("CARGO_PKG_VERSION"));
 use crate::BUILD_VERSION;
 
 /// `_PATH_BSHELL`.
+#[cfg(unix)]
 const PATH_BSHELL: &str = "/bin/sh";
 
+#[cfg(unix)]
 const STDIN_FILENO: RawFd = 0;
+#[cfg(unix)]
 const STDOUT_FILENO: RawFd = 1;
+#[cfg(unix)]
 const STDERR_FILENO: RawFd = 2;
+
+/// The pty master: what the server reads program output from and writes
+/// user input to.
+#[cfg(unix)]
+type Host = OwnedFd;
+/// The pseudoconsole (PLAN 7.1).
+#[cfg(windows)]
+type Host = ConPty;
+
+/// What upstream's child waits on before it execs: the write end of a pipe,
+/// closed on the first client packet. On Windows the program itself is
+/// suspended (`ConPty::release`), so there is nothing to hold.
+#[cfg(unix)]
+type ReleasePipe = OwnedFd;
+#[cfg(windows)]
+type ReleasePipe = ();
+
+/// `OsStr::from_bytes` for a slice of `as_encoded_bytes()` cut at ASCII
+/// characters. Windows has no safe conversion back, so it goes through
+/// UTF-8 there (an unpaired surrogate in an argument becomes U+FFFD).
+fn os_from_bytes(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    {
+        OsStr::from_bytes(bytes).to_os_string()
+    }
+    #[cfg(windows)]
+    {
+        OsString::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
 
 /// C `perror( s )`.
 fn perror(s: &str, e: &io::Error) {
@@ -90,8 +147,9 @@ fn perror(s: &str, e: &io::Error) {
 /// glibc's `program_invocation_short_name`, which `err` and `warn` print.
 fn progname() -> String {
     let argv0 = std::env::args_os().next().unwrap_or_default();
-    let bytes = argv0.as_bytes();
-    let base = match bytes.iter().rposition(|&b| b == b'/') {
+    let bytes = argv0.as_encoded_bytes();
+    let is_separator = |b: u8| b == b'/' || (cfg!(windows) && b == b'\\');
+    let base = match bytes.iter().rposition(|&b| is_separator(b)) {
         Some(i) => &bytes[i + 1..],
         None => bytes,
     };
@@ -189,7 +247,7 @@ fn getopt(args: &[OsString], optstring: &str, mut handle: impl FnMut(char, Optio
     };
     let mut i = 1;
     while i < args.len() {
-        let arg = args[i].as_bytes();
+        let arg = args[i].as_encoded_bytes();
         if arg == b"--" {
             break;
         }
@@ -214,7 +272,7 @@ fn getopt(args: &[OsString], optstring: &str, mut handle: impl FnMut(char, Optio
                 Some(false) => handle(c as char, None),
                 Some(true) => {
                     if j < arg.len() {
-                        handle(c as char, Some(OsStr::from_bytes(&arg[j..]).into()));
+                        handle(c as char, Some(os_from_bytes(&arg[j..])));
                     } else if i < args.len() {
                         handle(c as char, Some(args[i].clone()));
                         i += 1;
@@ -262,6 +320,19 @@ fn strtol_whole(s: &[u8]) -> (i64, bool) {
 
 /// Upstream `main`; returns the exit status.
 pub fn main() -> i32 {
+    /* Windows has no fork(): the process ssh started hands everything to a
+    detached copy of itself and relays its output (PLAN 7.1). */
+    #[cfg(windows)]
+    {
+        if std::env::var_os(winserver::FOREGROUND_VARIABLE).is_none() {
+            if let Some(code) = detach_parent() {
+                return code;
+            }
+        }
+        /* not for the shell */
+        std::env::remove_var(winserver::FOREGROUND_VARIABLE);
+    }
+
     /* For security, make sure we don't dump core */
     disable_dumping_core();
 
@@ -318,9 +389,9 @@ pub fn main() -> i32 {
                 })
             } else {
                 argv[i]
-                    .as_bytes()
+                    .as_encoded_bytes()
                     .strip_prefix(b"--scrollback=")
-                    .map(|v| OsStr::from_bytes(v).to_os_string())
+                    .map(os_from_bytes)
             };
             match value {
                 None => new_args.push(argv[i].clone()),
@@ -417,6 +488,15 @@ pub fn main() -> i32 {
     let mut command_path = OsString::new();
     let command_argv = match command_argv {
         Some(c) => c,
+        /* The shell Windows OpenSSH would start; no login-shell '-' prefix,
+        which Windows shells do not know. */
+        #[cfg(windows)]
+        None => {
+            command_path = winserver::default_shell();
+            with_motd = true;
+            vec![command_path.clone()]
+        }
+        #[cfg(unix)]
         None => {
             /* get shell name */
             let shell = match std::env::var_os("SHELL") {
@@ -468,12 +548,11 @@ pub fn main() -> i32 {
         clear_locale_variables();
         for i in &locale_vars {
             /* putenv( "NAME=VALUE" ); glibc removes NAME when there is no '=' */
-            let bytes = i.as_bytes();
+            let bytes = i.as_encoded_bytes();
             match bytes.iter().position(|&b| b == b'=') {
-                Some(eq) => std::env::set_var(
-                    OsStr::from_bytes(&bytes[..eq]),
-                    OsStr::from_bytes(&bytes[eq + 1..]),
-                ),
+                Some(eq) => {
+                    std::env::set_var(os_from_bytes(&bytes[..eq]), os_from_bytes(&bytes[eq + 1..]))
+                }
                 None => std::env::remove_var(i),
             }
         }
@@ -495,6 +574,7 @@ pub fn main() -> i32 {
                 client_ctype.str(),
                 client_charset
             );
+            #[cfg(unix)]
             let _ = std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg("locale")
@@ -532,7 +612,7 @@ fn get_timeout_env(name: &str) -> i64 {
     let mut timeout = 0;
     if let Some(envar) = std::env::var_os(name) {
         if !envar.is_empty() {
-            let (value, whole) = strtol_whole(envar.as_bytes());
+            let (value, whole) = strtol_whole(envar.as_encoded_bytes());
             timeout = value;
             if !whole {
                 errln!("{name} not a valid integer, ignoring");
@@ -547,6 +627,7 @@ fn get_timeout_env(name: &str) -> i64 {
 
 // Upstream's seven parameters plus the mosh-rs scrollback limit.
 #[allow(clippy::too_many_arguments)]
+#[cfg(unix)]
 fn run_server(
     desired_ip: Option<&str>,
     desired_port: Option<&str>,
@@ -770,12 +851,105 @@ fn run_server(
     Ok(0)
 }
 
+/// The fd `Select` watches for program output.
+fn host_poll_fd(host: &Host) -> Fd {
+    #[cfg(unix)]
+    {
+        host.as_raw_fd()
+    }
+    #[cfg(windows)]
+    {
+        host.fd()
+    }
+}
+
+/// One read of program output.
+fn host_read(host: &Host, buf: &mut [u8]) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        sys::read(host, buf)
+    }
+    #[cfg(windows)]
+    {
+        host.read(buf)
+    }
+}
+
+/// One write of user input; may write less than `buf`.
+fn host_write(host: &Host, buf: &[u8]) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        sys::write(host, buf)
+    }
+    #[cfg(windows)]
+    {
+        host.write(buf)
+    }
+}
+
+/// "Tell child to start login session": close the pipe it waits on, or on
+/// Windows resume the suspended program.
+fn release_child(host: &Host, pipe_fd: ReleasePipe) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = host;
+        sys::close(pipe_fd)
+    }
+    #[cfg(windows)]
+    {
+        let () = pipe_fd;
+        host.release()
+    }
+}
+
+/// "tell child process of resize": TIOCGWINSZ, then TIOCSWINSZ with the new
+/// columns and rows; on Windows `ResizePseudoConsole`. A failure starts the
+/// shutdown, as upstream.
+fn resize_host(host: &Host, width: usize, height: usize, network: &mut ServerConnection) {
+    #[cfg(unix)]
+    {
+        let mut window_size = match pty::get_winsize(host.as_raw_fd()) {
+            Ok(ws) => ws,
+            Err(e) => {
+                perror("ioctl TIOCGWINSZ", &e);
+                network.start_shutdown();
+                libc::winsize {
+                    ws_row: 0,
+                    ws_col: 0,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                }
+            }
+        };
+        // size_t to unsigned short, as upstream's assignment.
+        window_size.ws_col = width as u16;
+        window_size.ws_row = height as u16;
+        if let Err(e) = pty::set_winsize(host.as_raw_fd(), &window_size) {
+            perror("ioctl TIOCSWINSZ", &e);
+            network.start_shutdown();
+        }
+    }
+    #[cfg(windows)]
+    {
+        /* E_NOTIMPL: a pseudoconsole that cannot resize (Wine's) keeps its
+        size, and the session goes on; any other failure ends it, as upstream. */
+        const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
+        // size_t to unsigned short, as upstream's assignment.
+        if let Err(e) = host.resize(width as u16, height as u16) {
+            perror("ResizePseudoConsole", &e);
+            if e.raw_os_error() != Some(E_NOTIMPL) {
+                network.start_shutdown();
+            }
+        }
+    }
+}
+
 /// swrite( fd, str, len ): write everything or fail; `perror( "write" )` on
 /// failure. A short or interrupted write is not retried.
-fn swrite(fd: &OwnedFd, s: &[u8]) -> Result<(), ()> {
+fn swrite(fd: &Host, s: &[u8]) -> Result<(), ()> {
     let mut total_bytes_written = 0;
     while total_bytes_written < s.len() {
-        match sys::write(fd, &s[total_bytes_written..]) {
+        match host_write(fd, &s[total_bytes_written..]) {
             Ok(n) if n > 0 => total_bytes_written += n,
             Ok(_) => {
                 perror("write", &io::Error::from_raw_os_error(0));
@@ -792,8 +966,8 @@ fn swrite(fd: &OwnedFd, s: &[u8]) -> Result<(), ()> {
 
 /// The variables of `serve` that live across loop iterations.
 struct Serve<'a> {
-    host_fd: &'a OwnedFd,
-    pipe_fd: Option<OwnedFd>,
+    host_fd: &'a Host,
+    pipe_fd: Option<ReleasePipe>,
     terminal: &'a mut Complete,
     network: &'a mut ServerConnection,
     network_timeout_ms: u64,
@@ -816,8 +990,8 @@ enum Next {
 }
 
 fn serve(
-    host_fd: &OwnedFd,
-    pipe_fd: OwnedFd,
+    host_fd: &Host,
+    pipe_fd: ReleasePipe,
     terminal: &mut Complete,
     network: &mut ServerConnection,
     network_timeout: i64,
@@ -829,6 +1003,9 @@ fn serve(
     /* prepare to poll for events */
     let mut sel = Select::new();
     sel.add_signal(SIGTERM);
+    /* On Windows SIGINT would install a console control handler and cap
+    every wait at 50 ms; the detached server has no console to get one. */
+    #[cfg(unix)]
     sel.add_signal(SIGINT);
     sel.add_signal(SIGUSR1);
 
@@ -911,7 +1088,7 @@ impl Serve<'_> {
         let network_fd = *fd_list.last().expect("one fd");
         sel.add_fd(network_fd);
         if !network.shutdown_in_progress() && !self.host_eof {
-            sel.add_fd(host_fd.as_raw_fd());
+            sel.add_fd(host_poll_fd(host_fd));
         }
 
         let active_fds = sel.select(timeout);
@@ -957,26 +1134,7 @@ impl Serve<'_> {
                             }
                         }
                         /* tell child process of resize */
-                        let mut window_size = match pty::get_winsize(host_fd.as_raw_fd()) {
-                            Ok(ws) => ws,
-                            Err(e) => {
-                                perror("ioctl TIOCGWINSZ", &e);
-                                network.start_shutdown();
-                                libc::winsize {
-                                    ws_row: 0,
-                                    ws_col: 0,
-                                    ws_xpixel: 0,
-                                    ws_ypixel: 0,
-                                }
-                            }
-                        };
-                        // size_t to unsigned short, as upstream's assignment.
-                        window_size.ws_col = res.width as u16;
-                        window_size.ws_row = res.height as u16;
-                        if let Err(e) = pty::set_winsize(host_fd.as_raw_fd(), &window_size) {
-                            perror("ioctl TIOCSWINSZ", &e);
-                            network.start_shutdown();
-                        }
+                        resize_host(host_fd, res.width, res.height, network);
                     }
                     terminal_to_host.extend(terminal.act_action(action));
                 }
@@ -994,7 +1152,7 @@ impl Serve<'_> {
                 /* Tell child to start login session. */
                 if !self.child_released {
                     if let Some(pipe_fd) = self.pipe_fd.take() {
-                        if let Err(e) = sys::close(pipe_fd) {
+                        if let Err(e) = release_child(host_fd, pipe_fd) {
                             err(1, "child release", &e);
                         }
                     }
@@ -1003,13 +1161,13 @@ impl Serve<'_> {
             }
         }
 
-        if !network.shutdown_in_progress() && !self.host_eof && sel.read(host_fd.as_raw_fd()) {
+        if !network.shutdown_in_progress() && !self.host_eof && sel.read(host_poll_fd(host_fd)) {
             /* input from the host needs to be fed to the terminal */
             const BUF_SIZE: usize = 16384;
             let mut buf = [0u8; BUF_SIZE];
 
             /* fill buffer if possible */
-            let bytes_read = sys::read(host_fd, &mut buf);
+            let bytes_read = host_read(host_fd, &mut buf);
 
             /* If the pty slave is closed, reading from the master can fail with
             EIO (see #264).  So we treat errors on read() like EOF. */
@@ -1109,6 +1267,7 @@ impl Serve<'_> {
 }
 
 /* Print the motd from a given file, if available */
+#[cfg(unix)]
 fn print_motd(filename: &str) -> bool {
     let Ok(mut motd) = File::open(filename) else {
         return false;
@@ -1131,6 +1290,7 @@ fn print_motd(filename: &str) -> bool {
     true
 }
 
+#[cfg(unix)]
 fn chdir_homedir() {
     let home: OsString = match std::env::var_os("HOME") {
         Some(home) => home,
@@ -1150,16 +1310,19 @@ fn chdir_homedir() {
     std::env::set_var("PWD", &home);
 }
 
+#[cfg(unix)]
 fn motd_hushed() -> bool {
     /* must be in home directory already */
     std::fs::symlink_metadata(".hushlogin").is_ok()
 }
 
+#[cfg(unix)]
 fn device_exists(ut_line: &str) -> bool {
     let device_name = format!("/dev/{ut_line}");
     std::fs::symlink_metadata(device_name).is_ok()
 }
 
+#[cfg(unix)]
 fn warn_unattached(ignore_entry: &str) {
     /* get username */
     let pw = match sys::getpwuid() {
@@ -1210,5 +1373,184 @@ fn warn_unattached(ignore_entry: &str) {
             unattached_mosh_servers.len(),
             pid_string
         );
+    }
+}
+
+/// The Windows `fork()` (PLAN 7.1): start the detached copy, relay what it
+/// prints until it detaches, and print what upstream's parent prints after
+/// the fork. Returns the exit status for this process, or None when the copy
+/// could not be started, in which case this process runs the server itself
+/// (upstream goes on without detaching when fork fails).
+#[cfg(windows)]
+fn detach_parent() -> Option<i32> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let mut child = match winserver::spawn_detached(&args) {
+        Ok(child) => child,
+        Err(e) => {
+            perror("fork", &e);
+            return None;
+        }
+    };
+    if !child.broke_away {
+        errln!(
+            "Warning: mosh-server could not leave the ssh session's job object; \
+             the session may end when ssh disconnects."
+        );
+    }
+
+    /*
+     * If mosh-server is run on a pty, then typeahead may echo and break mosh.pl's
+     * detection of the MOSH CONNECT message.  Print it on a new line to bodge
+     * around that. (The copy's stdin is not a console, so this process does it.)
+     */
+    if winserver::stdin_is_console() {
+        outp!("\r\n\n"); /* puts( "\r\n" ) */
+        let _ = io::stdout().flush();
+    }
+
+    let the_pid = child.pid;
+    let out = child.relay_output(|line| {
+        if line.starts_with(b"MOSH CONNECT ") {
+            errp!(
+                "\nmosh-server ({PACKAGE_STRING}) [build {BUILD_VERSION}]\n\
+                 Copyright 2012 Keith Winstein <mosh-devel@mit.edu>\n\
+                 License GPLv3+: GNU GPL version 3 or later <http://gnu.org/licenses/gpl.html>.\n\
+                 This is free software: you are free to change and redistribute it.\n\
+                 There is NO WARRANTY, to the extent permitted by law.\n\n"
+            );
+            errln!("[mosh-server detached, pid = {the_pid}]");
+        }
+    });
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    /* The copy detached: this process is done, as upstream's parent. If it
+    never printed MOSH CONNECT it failed (bad arguments, port in use) or
+    printed help or version, and its exit status is ours. */
+    let connected = out
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(b"MOSH CONNECT "));
+    if connected {
+        return Some(0);
+    }
+    // u32 to int: Windows exit codes are DWORDs; NTSTATUS codes wrap negative.
+    Some(child.wait().map_or(1, |code| code as i32))
+}
+
+/// `run_server` on Windows: the same steps, with the pseudoconsole created
+/// (suspended) before `MOSH CONNECT`, so a command that cannot be started
+/// is reported through ssh instead of after the client connects.
+// Upstream's seven parameters plus the mosh-rs scrollback limit.
+#[allow(clippy::too_many_arguments)]
+#[cfg(windows)]
+fn run_server(
+    desired_ip: Option<&str>,
+    desired_port: Option<&str>,
+    _command_path: &OsStr,
+    command_argv: &[OsString],
+    colors: i32,
+    verbose: u32,
+    _with_motd: bool,
+    scrollback: usize,
+) -> Result<i32, Error> {
+    /* get network idle timeout */
+    let network_timeout = get_timeout_env("MOSH_SERVER_NETWORK_TMOUT");
+    /* get network signaled idle timeout */
+    let network_signaled_timeout = get_timeout_env("MOSH_SERVER_SIGNAL_TMOUT");
+    /* initial window size: the copy has no terminal to ask, so upstream's
+    defaults; they will be overwritten by client on first connection. */
+    let (cols, rows): (u16, u16) = (80, 24);
+
+    /* open parser and terminal */
+    let mut terminal = Complete::new(cols as usize, rows as usize);
+    /* mosh-rs scrollback: used only if the client's capabilities ask for it */
+    terminal.set_scrollback_limit(scrollback);
+
+    /* open network */
+    let blank = UserStream::new();
+    let mut network = ServerConnection::new_server(&terminal, &blank, desired_ip, desired_port)?;
+
+    network.set_verbose(verbose);
+    Select::set_verbose(verbose);
+
+    /* The child's environment, set in this process, which the program
+    inherits (upstream sets it in the forked child). */
+    let default_term = "xterm";
+    let color_term = "xterm-256color";
+    std::env::set_var(
+        "TERM",
+        if colors == 256 {
+            color_term
+        } else {
+            default_term
+        },
+    );
+    /* ask ncurses to send UTF-8 instead of ISO 2022 for line-drawing chars */
+    std::env::set_var("NCURSES_NO_UTF8_ACS", "1");
+    /* clear STY environment variable so GNU screen regards us as top level */
+    std::env::remove_var("STY");
+    chdir_homedir();
+
+    /* Fork child process: suspended until the first client packet */
+    let host = match ConPty::spawn(command_argv, cols, rows) {
+        Ok(host) => host,
+        Err(e) => {
+            warn(
+                &format!(
+                    "CreateProcess: {}",
+                    command_argv
+                        .first()
+                        .map(|c| c.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                &e,
+            );
+            exit(1);
+        }
+    };
+
+    outln!("MOSH CONNECT {} {}", network.port()?, network.get_key());
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+
+    /* close file descriptors */
+    if verbose == 0 {
+        /* This is what lets the first process (and ssh) finish. */
+        if let Err((call, e)) = winserver::redirect_stdio_to_nul() {
+            perror(call, &e);
+            exit(1);
+        }
+    }
+
+    match serve(
+        &host,
+        (),
+        &mut terminal,
+        &mut network,
+        network_timeout,
+        network_signaled_timeout,
+    ) {
+        Ok(()) => {}
+        Err(Error::Network(e)) => errln!("Network exception: {e}"),
+        Err(Error::Crypto(e)) => errln!("Crypto exception: {e}"),
+    }
+
+    /* close( master ): closes the pseudoconsole */
+    drop(host);
+
+    outp!("\n[mosh-server is exiting.]\n");
+    let _ = io::stdout().flush();
+
+    Ok(0)
+}
+
+/// `chdir_homedir` on Windows: `%USERPROFILE%` (no PWD; Windows shells do
+/// not read it).
+#[cfg(windows)]
+fn chdir_homedir() {
+    let Some(home) = winserver::home_dir() else {
+        return; /* non-fatal */
+    };
+    if let Err(e) = std::env::set_current_dir(&home) {
+        perror("chdir", &e);
     }
 }
