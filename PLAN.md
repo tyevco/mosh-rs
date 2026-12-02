@@ -61,7 +61,7 @@ One Cargo workspace, four crates, plus tooling that is not shipped.
   Transport is generic over a `State` trait with exactly the methods upstream's template requires: `diff_from`, `init_diff`, `apply_string`, `subtract`, `reset_input`, `compare` (the sender's verbose round-trip check, which upstream's `make check` greps for), and equality, plus `subtract_self` for upstream's `subtract( this )` call on the front state, which Rust borrows cannot express as aliasing (default: subtract a copy; `UserStream` overrides with clear, `Complete` with nothing).
   Sockets via `mosh-platform` (`mosh_platform::socket`); the crate itself has no `unsafe` and no `#[cfg]` platform code (`#![forbid(unsafe_code)]`).
   Ported from `upstream/src/crypto` and `upstream/src/network`.
-- `crates/platform`: the only crate with `#[cfg(unix)]` and `#[cfg(windows)]` code, apart from the `#[cfg(unix)]` on `crates/mosh/src/server` and the `mosh-server` binary (the server is Unix-only).
+- `crates/platform`: the only crate with `#[cfg(unix)]` and `#[cfg(windows)]` code, apart from the `#[cfg(unix)]`/`#[cfg(windows)]` branches in `crates/mosh/src/server`, where upstream's fork, forkpty and ioctl calls sit (the Windows server, section 7.1).
   Local terminal: raw mode on and off, size query, resize detection, blocking byte reads on a thread, byte writes.
   Pseudoterminal: forkpty, window size, child wait (unix only).
   Process: spawn `ssh` and read its output (both platforms).
@@ -252,8 +252,22 @@ Design, all gated on negotiation so old peers see byte-identical behavior:
 - Console setup errors, including a failure to start the input thread, are returned from `raw_mode_on`, and the client prints them and exits 1 as it does for a failed `tcgetattr` (section 9 item 11).
 - ssh: spawn `ssh.exe` from the Windows OpenSSH that ships with Windows 10 and later.
 - Build: cross-compile on devbox for `x86_64-pc-windows-gnu` with the mingw package already available there, copy the exe to the laptop for testing. Releases use the MSVC target built on a Windows GitHub Actions runner.
-- `mosh-server` is unix only, as upstream.
+- `mosh-server` also runs on Windows (section 7.1); upstream has no Windows server.
 - TERM: Windows normally has none. If TERM is unset or empty when `mosh.exe` or `mosh-client.exe` starts, it sets `TERM=xterm-256color` for itself and its children (`mosh_platform::tty::default_term_if_unset`, section 9 item 12), which Windows Terminal and conhost with VT processing implement. On unix nothing changes.
+
+## 7.1. Windows server
+
+Added 2026-12-02 at the user's request (it was deferred in section 12 before). Target: Windows 11 x64; nothing older has been run. Goal: an unmodified mosh 1.4.0 client talks to `mosh-server.exe` with no wire change. The same `crates/mosh/src/server/mod.rs` runs, with three substitutions where upstream makes Unix-only calls:
+
+- `forkpty` + `execvp` become a pseudoconsole (`mosh_platform::conpty`, direct `windows-sys` calls, no new dependency): `CreatePseudoConsole`, then `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, `STARTF_USESTDHANDLES` with invalid handles (so a server whose own handles are redirected cannot pass them to the program) and `CREATE_SUSPENDED`. Upstream's child waits on a pipe until the first client packet; here the program stays suspended and `ResumeThread` runs where upstream closes the pipe. `TIOCSWINSZ` becomes `ResizePseudoConsole`; `E_NOTIMPL` from it (Wine) is reported and not fatal, every other failure starts the shutdown as upstream.
+- Output: a thread reads the ConPTY output pipe and forwards it over a loopback TCP connection that `Select` polls (the client's console-input pattern, section 7). The socket buffer blocks the thread when the network is slow, so nothing queues without bound. After the receiving end is gone the thread keeps draining, because `ClosePseudoConsole` can wait for conhost's last write. The pipe does not end when the program exits (conhost holds it), so a second thread waits on the process and then closes the pseudoconsole; the reader then sees end of file, as a pty master does when the slave closes.
+- Before `CreateProcessW` the server calls `SetConsoleCtrlHandler(NULL, FALSE)`, the counterpart of upstream resetting SIGHUP and SIGPIPE in its child: a process that ignores Ctrl+C passes that on to its children, and Ctrl+C typed in the session would interrupt nothing (found on Windows 11, 2026-12-02).
+- `fork()` becomes a detached copy (`mosh_platform::winserver::spawn_detached`). The process ssh started runs this executable again with the same arguments, `DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB` and `MOSH_SERVER_FOREGROUND=1`. It inherits exactly two handles (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): the write ends of its stdout and stderr pipes. The first process copies both to its own until the copy points them at NUL (upstream's /dev/null redirect), prints upstream's banner and `[mosh-server detached, pid = N]` when it sees the `MOSH CONNECT` line, and exits 0; if the copy exits without printing it, its exit status is the first process's. Windows OpenSSH puts session processes in a kill-on-close job that allows breakaway since Win32-OpenSSH 7.6.0.0p1 (PowerShell/Win32-OpenSSH issue #1032); if breakaway is refused the copy starts inside the job with a warning. The copy has the same token; nothing is elevated, no service, no IPC endpoint. The session key goes only through the stdout pipe, as upstream's goes through stdout.
+- `MOSH_SERVER_FOREGROUND` set by a user runs the server in that process (debugging, with `-v` to keep stderr).
+- Default command: the shell Windows OpenSSH starts, `DefaultShell` under `HKLM\SOFTWARE\OpenSSH`, else `%COMSPEC%`, else `cmd.exe`, with no login-shell `-` prefix. `$SHELL` is not read. The program starts in `%USERPROFILE%` with `TERM` set as upstream (`xterm`, or `xterm-256color` for `-c 256`).
+- The pseudoconsole is created before `MOSH CONNECT` is printed, so a command that cannot start is reported through ssh (`CreateProcess: NAME: error`) instead of after the client connects.
+- Not ported on Windows: the motd and the detached-session warning (no motd files, no utmp); the initial window size is 80x24 until the client sends its size.
+- ConPTY re-renders the program's output; that rendering, not the raw bytes, feeds the server's terminal emulator.
 
 ## 8. Launcher
 
@@ -306,6 +320,8 @@ The default client is `mosh-client` (`mosh-client.exe` on Windows) next to the l
 
 18. In the default `--experimental-remote-ip=proxy` mode, the launcher first runs `<ssh> -O check <userhost>` (stdout discarded) and, when it exits 0 and its stderr contains `Master running` (an ssh ControlMaster socket is open for that host), prints one line to stderr before ssh runs: `mosh: ssh has a ControlMaster socket for HOST, but the default address discovery opens a new connection (ssh -S none); use --experimental-remote-ip=remote to reuse the socket.`
     Behaviour is otherwise unchanged (the session still uses `-S none`, as upstream), so the 73 launcher message cases still match mosh.pl, which never prints this. Nothing is printed when `-O check` fails for any reason (no ControlPath, no socket, an ssh wrapper without `-O`, Windows OpenSSH).
+
+19. `mosh-server` runs on Windows (section 7.1), which upstream does not. On Unix nothing changes. The Windows-only behavior: the detached copy instead of `fork()` (including `MOSH_SERVER_FOREGROUND`), the pseudoconsole instead of a pty, the OpenSSH default shell instead of the login shell, the pseudoconsole created before `MOSH CONNECT`, a non-fatal `E_NOTIMPL` resize, and no motd or detached-session warning. Upstream's wire protocol, options, messages and timeouts are unchanged.
 
 Anything else that differs from upstream is a bug.
 
@@ -381,4 +397,4 @@ Not yet done: public repo, tag v0.1.0.
 
 ## 12. Deferred
 
-X forwarding, port forwarding, SOCKS (mosh never had them), IPv6 beyond what the interop matrix exercises, `--bind-server=IP`, Windows server.
+X forwarding, port forwarding, SOCKS (mosh never had them), IPv6 beyond what the interop matrix exercises, `--bind-server=IP`. (The Windows server was deferred here until 2026-12-02; it is section 7.1 now.)

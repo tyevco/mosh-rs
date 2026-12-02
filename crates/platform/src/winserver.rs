@@ -57,8 +57,6 @@
 //! end with the ssh connection. Nothing is elevated and no service is used:
 //! the copy runs with the same token as the process ssh started.
 
-#![cfg(windows)]
-
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -79,9 +77,8 @@ use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB,
-    CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS,
-    EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
 use crate::conpty::{command_line, AttributeList};
@@ -257,8 +254,8 @@ pub fn spawn_detached(args: &[OsString]) -> io::Result<Detached> {
     let exe_w = wide(exe.as_os_str());
     let mut result = Err(io::Error::from(io::ErrorKind::Other));
     for flags in [
-        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB,
-        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
+        DETACHED_PROCESS,
     ] {
         let mut attributes = AttributeList::new(1)?;
         // SAFETY: `inherit` holds two valid inheritable handles and outlives

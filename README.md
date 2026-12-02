@@ -155,7 +155,7 @@ Keep the two in the same folder, because `mosh.exe` starts the `mosh-client.exe`
 In Windows Terminal, run `.\mosh.exe user@host` from that folder, or add the folder to your `PATH` and run `mosh user@host`.
 
 The launcher uses the OpenSSH client that ships with Windows 10 and later.
-There is no Windows server, so the remote host needs `mosh-server` from mosh-rs or mosh 1.4.
+The remote host needs `mosh-server` from mosh-rs or mosh 1.4; a Windows server is in progress and not yet in the release zips (see [Windows server](#windows-server-in-progress)).
 The escape key is Ctrl-^, which you type as Ctrl+6 in Windows Terminal (Ctrl+6 then `.` quits a session).
 [Windows](#windows) describes what has been tested.
 
@@ -170,7 +170,7 @@ cargo install --locked mosh
 
 Do not run `cargo install mosh-rs`: the crate named `mosh-rs` on crates.io is an unrelated project.
 To build a specific commit, use `cargo install --locked --git https://github.com/Arunjay4213/mosh-rs --tag v0.1.4 mosh`.
-On Windows the installed `mosh-server.exe` only prints that the server is not supported there (see [Windows](#windows)).
+On Windows, 0.1.4's `mosh-server.exe` only prints that the server is not supported there; the in-progress Windows server is described in [Windows server](#windows-server-in-progress).
 
 ### From source
 
@@ -344,7 +344,7 @@ The Windows client puts the console into VT mode.
 Keys then arrive as the same escape-sequence bytes a Unix terminal produces, and output is plain VT bytes, so there is no key translation layer.
 It starts the server with the `ssh.exe` that ships with Windows 10 and later, and assumes `TERM=xterm-256color` when TERM is unset, which it normally is on Windows.
 `mosh.exe` and `mosh-client.exe` link the C runtime statically and import only DLLs that ship with Windows, so they run on a clean install without the Visual C++ redistributable (0.1.3 and earlier needed `VCRUNTIME140.dll`).
-`mosh-server` stays Unix-only, as in upstream.
+Upstream has no Windows server; mosh-rs is adding one (next section).
 
 The escape key is Ctrl-^, as in upstream, and in Windows Terminal you type it as Ctrl+6, so Ctrl+6 then `.` quits the session.
 
@@ -354,6 +354,44 @@ The session stayed live when Wi-Fi was turned off and back on.
 Sleep and wake was tested on 2026-10-13 with `top` running, and after a minute asleep the session was live and `top` kept updating.
 While `top` redrew, `mosh-client.exe` used 0.1% of one core and 14.7 MB of memory, measured over 60 seconds.
 Windows has no job control, so Ctrl-^ Ctrl-Z does not suspend the client and the Ctrl-Z goes to the remote shell instead.
+
+## Windows server (in progress)
+
+`mosh-server.exe` runs natively on Windows 11 x64, with no WSL, Cygwin or MSYS2: the shell runs in a Windows pseudoconsole (ConPTY), and the wire protocol is unchanged, so any mosh 1.4 client can connect.
+It is not in a release yet. Build it from the `claude/windows-mosh-server-09orij` branch (cross-compiled with `cargo build --release --target x86_64-pc-windows-gnu -p mosh --bin mosh-server` and mingw, or natively with the MSVC target and the Visual Studio C++ tools).
+How it maps upstream's fork and pty onto Windows is in [PLAN.md](PLAN.md) section 7.1.
+
+What happens:
+
+- `mosh-server new [-p PORT[:PORT2]] [-i IP] [-c COLORS] [-v] [-- COMMAND...]`: the same options and output as upstream. It prints `MOSH CONNECT PORT KEY`, then starts a detached copy of itself, outside the ssh session's job object where Windows allows that, and exits, as upstream forks and exits.
+- Without a command it starts the shell Windows OpenSSH would start: `DefaultShell` under `HKLM\SOFTWARE\OpenSSH`, else `%COMSPEC%` (normally `cmd.exe`). `-- powershell.exe -NoLogo` or `-- pwsh.exe` picks another.
+- The shell runs as the same user, with the same token, in `%USERPROFILE%`. Nothing is elevated and no service is installed.
+- Set `MOSH_SERVER_FOREGROUND=1` to run the server in the current console for debugging (add `-v` for diagnostics).
+
+Firewall: Windows Defender Firewall blocks the server's UDP port until a rule allows it.
+The first time `mosh-server.exe` binds a port, Windows shows a prompt; if it is dismissed, Windows adds two **Block** rules named `mosh-server`, which win over any Allow rule.
+mosh-rs never changes firewall settings. A scoped rule, from an elevated PowerShell (narrow the port range to what you pass to `-p`; mosh's default range is 60000-61000):
+
+```powershell
+Get-NetFirewallRule -DisplayName 'mosh-server' -ErrorAction SilentlyContinue | Remove-NetFirewallRule   # the prompt's Block rules, if any
+New-NetFirewallRule -DisplayName 'mosh-server' -Direction Inbound -Protocol UDP -LocalPort 60000-61000 -Program 'C:\path\to\mosh-server.exe' -Action Allow
+```
+
+Tested on 2026-12-02 on Windows 11 Home 10.0.26200 x64 (`mosh-server.exe` cross-built for `x86_64-pc-windows-gnu`), with the unmodified mosh 1.4.0 `mosh-client` from Ubuntu 24.04 in WSL 2 as the client, started by hand with `MOSH_KEY` (no ssh):
+
+| Check | Result |
+|---|---|
+| `mosh-server.exe new -p PORT -- cmd.exe` | `MOSH CONNECT`, upstream banner, `[mosh-server detached, pid = N]`, exit 0; the detached server keeps the port |
+| Typing in `cmd.exe`, nested `powershell.exe` 5.1 | works; runs as the logged-in user in `%USERPROFILE%` |
+| Resize | the client resized to 120x40; `mode con` reports 120 columns, 40 lines |
+| Unicode, colors | `héllo wörld 世界 ✓` after `chcp 65001`; 256-color SGR reaches the client |
+| Ctrl+C | stops `ping -t` and returns to the prompt |
+| Through `udp-impair` (10% loss, 50±20 ms, 5% reordering) | typing and output work |
+| 10 s blackout | a line typed during it arrives after it |
+| Roaming | output continues after two client address changes, and after a 2-minute outage that came back from a new client port |
+| `exit` in the shell | the client prints `[mosh is exiting.]` and exits 0; the server, `cmd.exe` and `conhost.exe` are gone and the port is free |
+
+Not tested yet: the ssh bootstrap through Windows OpenSSH (`mosh user@windows-host`, including whether the session outlives ssh and whether the launcher still finds the `MOSH CONNECT` line when ssh allocates a pty; `mosh --no-ssh-pty` is the fallback), `pwsh.exe`, Windows 10, ARM64, and an MSVC build of the server.
 
 ## How correctness is checked
 

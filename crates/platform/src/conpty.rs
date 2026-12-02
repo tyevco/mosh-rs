@@ -59,8 +59,6 @@
 //! (before Windows 11 24H2), so the reader thread keeps draining the pipe
 //! even after the socket's receiving end is gone.
 
-#![cfg(windows)]
-
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -71,7 +69,8 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, S_OK};
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::Console::{
-    ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
+    ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, SetConsoleCtrlHandler, COORD,
+    HPCON,
 };
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
@@ -299,6 +298,16 @@ impl ConPty {
         si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         si.lpAttributeList = attributes.as_ptr();
+
+        /* "reenable signals" (upstream's child sets SIGHUP and SIGPIPE back
+        to SIG_DFL before exec): a process started with
+        CREATE_NEW_PROCESS_GROUP, or by a parent that ignored Ctrl+C, ignores
+        Ctrl+C, and its children inherit that, so Ctrl+C typed in the session
+        would never interrupt anything. Restore normal processing; the flag
+        is inherited by the program. */
+        // SAFETY: a NULL handler with FALSE only clears this process's
+        // ignore-Ctrl+C flag; no callback is registered.
+        unsafe { SetConsoleCtrlHandler(None, 0) };
 
         let mut command_line = wide(&command_line(argv));
         // SAFETY: zeroed is a valid PROCESS_INFORMATION; filled on success.
