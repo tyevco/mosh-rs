@@ -787,3 +787,9 @@ Also in this commit: the unused `unicode-width` and `lexopt` declarations are re
   - Piped (`cmd /c "mosh-server 'new' '-p' '60132' > file"` and the unquoted form): output starts with `MOSH CONNECT`, no ESC byte, exit 0.
 - Checks: `cargo fmt --all --check` 0; `cargo clippy --workspace --all-targets -- -D warnings` 0; Windows target (`-p mosh-platform -p mosh -p mosh-tests`) 0; `cargo +1.89.0 clippy` Linux 0, Windows 0.
 - Not tested: a real sshd (not installed yet).
+## 2026-12-02 Windows server: real Windows OpenSSH bootstrap (claude session, WIP, no gate)
+
+- Setup: Win32-OpenSSH 9.5p2 sshd on the test PC, default shell cmd.exe; client side upstream mosh 1.4.0 (`/usr/bin/mosh`, `mosh-client`) in WSL Ubuntu 24.04, `--ssh` with a test key, server address 100.119.250.26, `-p 60150`.
+- `mosh --no-ssh-pty -p 60150 micro@100.119.250.26`: prompt `micro@MSI C:\Users\micro>`; `echo ssh=%SSH_CONNECTION% term=%TERM%& whoami` printed `ssh=100.119.250.26 51938 100.119.250.26 22 term=xterm-256color`, `msi\micro`; `dir /w` output; resize to 120x40, `mode con` `Columns: 120`; 20 s after ssh had closed, `echo still-here` answered; `exit`: `[mosh is exiting.]`, exit 0, no mosh-server left.
+- `ssh -T` with mosh.pl's exact command (`mosh-server 'new' '-c' '256' '-s' '-p' '60150' '-l' 'LANG=C.UTF-8'`): mosh.pl parse verdict `PARSED (port 60150)`; the detached server stayed up after ssh exited (no job-object warning).
+- Default `mosh` (`ssh -n -tt`): fails with "Did not find mosh server startup message" because sshd 9.5p2 runs nothing under a pty with stdin at EOF (also `ssh -n -tt host 'echo hello-from-cmd'`: no output; with stdin held open: output). See INTERVENTIONS.md.
